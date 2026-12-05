@@ -1,0 +1,136 @@
+CREATE FUNCTION assign_unit(p_train int, p_unit int, p_start date, p_end date)
+RETURNS integer LANGUAGE sql VOLATILE AS $$
+    WITH added AS (
+        INSERT INTO train_composition (train_id, unit_id, start_date, end_date)
+        SELECT p_train, p_unit, p_start, p_end
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM train_composition c
+            WHERE c.unit_id = p_unit
+              AND daterange(c.start_date, c.end_date, '[]')
+                  && daterange(p_start, p_end, '[]')
+        )
+        RETURNING unit_id
+    )
+    SELECT count(*)::integer FROM added;
+$$;
+
+
+CREATE VIEW conflicts AS
+SELECT a.unit_id, a.train_id AS train_a, b.train_id AS train_b,
+       a.start_date AS start_a, a.end_date AS end_a,
+       b.start_date AS start_b, b.end_date AS end_b
+FROM train_composition a
+JOIN train_composition b
+  ON a.unit_id = b.unit_id AND a.train_id < b.train_id
+ AND daterange(a.start_date, a.end_date, '[]') && daterange(b.start_date, b.end_date, '[]');
+COMMIT;
+
+-- 1. T1. Последовательная проверка: ответы 1, затем 0
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT assign_unit(101, 1, DATE '2026-12-10', DATE '2026-12-20');
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+SELECT * FROM train_composition ORDER BY unit_id, train_id;
+SELECT * FROM conflicts;
+ROLLBACK;
+
+-- 2.1 T1. Получаем 1. Оставляю транзакцию открытой йоооу
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT assign_unit(101, 1, DATE '2026-12-10', DATE '2026-12-20');
+
+-- 2.2 T2. До COMMIT первой транзакции тоже получаем 1
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+COMMIT;
+
+-- 2.3 T1 Зафиксировать тут нада. Два назначения, в conflicts пара (1, 101, 102)
+COMMIT;
+SELECT * FROM train_composition ORDER BY unit_id, train_id;
+SELECT * FROM conflicts;
+
+-- 3.0 T1. Опыт с блокировкой на пустом составе
+DELETE FROM train_composition;
+
+-- 3.1 T1 Сначала захватываю строку вагона, затем проверяб период и назначаю йооу
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit WHERE unit_id = 1 FOR UPDATE;
+SELECT assign_unit(101, 1, DATE '2026-12-10', DATE '2026-12-20');
+
+-- 3.2 T2. Та же строка вагона. Запрос будет ждать. Перейти в T1
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit WHERE unit_id = 1 FOR UPDATE;
+
+-- 3.3 T1. Освободить блокировку. Дождаться завершения шага 3.2
+COMMIT;
+
+-- 3.4 T2. Отдельная команда в READ COMMITTED видит запись T1 и ответ 0
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+COMMIT;
+SELECT * FROM train_composition ORDER BY unit_id, train_id;
+SELECT * FROM conflicts;
+
+-- 4.0 T1. Начинаю опыт SERIALIZABLE на пустом составе
+DELETE FROM train_composition;
+
+-- 4.1 T1. Первая заявка и оставляю транзакцию открытой йоооу
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT assign_unit(101, 1, DATE '2026-12-10', DATE '2026-12-20');
+
+-- 4.2 T2. Вторая заявка и оставляю транзакцию открытой брух йоооу
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+
+-- 4.3 T1. Зафиксировал первую транзакцию йоооу
+COMMIT;
+
+-- 4.4 T2. При данном порядке ожидается ошибка сериализации SQLSTATE 40001 генг йоу
+COMMIT;
+
+-- 4.5 T2. А теперь повторяю всю отмененную транзакцию. Теперь ответ 0 :D
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+COMMIT;
+SELECT * FROM train_composition ORDER BY unit_id, train_id;
+SELECT * FROM conflicts;
+
+-- 5.1 T1. Пакетное назначение двух вагонов. Сначала блокируем вагон 1
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit WHERE unit_id = 1 FOR UPDATE;
+
+-- 5.2 T2. Второй диспэтчер начинает с вагона 2
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit WHERE unit_id = 2 FOR UPDATE;
+
+-- 5.3 T1. Ждет вагон 2. Сразу ннадо перейти в T2
+SELECT unit_id FROM rolling_unit WHERE unit_id = 2 FOR UPDATE;
+
+-- 5.4 T2. Ждет вагон 1. Цикл ожидания должен быть вот такой воть: T1 -> T2 -> T1.
+SELECT unit_id FROM rolling_unit WHERE unit_id = 1 FOR UPDATE;
+
+-- 5.5 T1 и T2. После ответа сервера выполнить нада в КАЖДОМ окне ваще в каждом
+ROLLBACK;
+
+-- 6.0 T1. Сброс перед пакетным назначением
+DELETE FROM train_composition;
+
+-- 6.1 T1. Захватываю оба вагона в порядке unit_id, затем назначаю оба
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit
+WHERE unit_id IN (1, 2) ORDER BY unit_id FOR UPDATE;
+SELECT assign_unit(101, 1, DATE '2026-12-10', DATE '2026-12-20');
+SELECT assign_unit(101, 2, DATE '2026-12-10', DATE '2026-12-20');
+
+-- 6.2 T2. В том же порядке. Ждет на первом вагоне. Перехожу в T1
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT unit_id FROM rolling_unit
+WHERE unit_id IN (1, 2) ORDER BY unit_id FOR UPDATE;
+
+-- 6.3 T1. Я зафиксировал. Запрос из 6.2 завершится без дедлок по идеи
+COMMIT;
+
+-- 6.4 T2. Теперь оба вагона заняты: ответы 0 и 0. Проверка: 2 строки, 0 конфликтов
+SELECT assign_unit(102, 1, DATE '2026-12-15', DATE '2026-12-25');
+SELECT assign_unit(102, 2, DATE '2026-12-15', DATE '2026-12-25');
+COMMIT;
+SELECT * FROM train_composition ORDER BY unit_id, train_id;
+SELECT * FROM conflicts;

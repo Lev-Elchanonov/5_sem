@@ -1,0 +1,297 @@
+-- ЗАПРОС 2 ИНДЕКСЫ
+
+CREATE INDEX IF NOT EXISTS lab7_stop_trip_idx -- 1ый индекс. Сразу выдаст нам адреса строк в Trip_stop у которых нудный id (их всего 5-10 из 661295)
+    ON Trip_stop (trip_id)
+    WHERE status <> 'cancelled';
+
+-- есть обычный индекс (без where)
+-- есть еще составной (ON Trip_stop (trip_id, planned_arrival). Два столбца тогда будут образовывать ключ
+-- это частичный (добавляется WHERE, потому что там где нужен этот индекс везде <> cancelled)
+-- есть еще с доп столбцами (ON Trip_stop (trip_id) INCLUDE (planned_arrival) - столбец planned_arrival тоже лежит в индексе (чтобы не обращаться вообще к бд)
+-- уникальный (CREATE UNIQUE INDEX) - дополнительно запрещает повторяющиеся значения ключа
+
+-- В моем случае уникальный не подходит, потому что у одного рейса несколько остановок
+--
+ANALYZE Trip_stop;
+
+-- В этом запросе строим отчет по каждоый станции за 1ый квартал 2025 года.
+-- Соответственно тут напрашивается индекс отбора рейсов за 1ый квартал
+CREATE OR REPLACE TEMP VIEW report_trips AS -- сохраненный SQL запрос в бд
+SELECT t.trip_id, t.trip_date, t.train_id, s.scheme_id, ls.line_id,
+       f.station_id AS origin_id, z.station_id AS destinatin_id,
+       f.actual_departure AS departed_at, z.actual_arrival AS arrived_at,
+       EXTRACT(EPOCH FROM f.actual_departure - f.planned_departure) / 60 AS departure_min, -- EPOCH вытащит интервал в общее колво секунд
+       EXTRACT(EPOCH FROM z.actual_arrival - z.planned_arrival) / 60 AS arrival_min,
+       CASE
+           WHEN f.stop_id IS NULL AND EXISTS(
+               SELECT 1 FROM Trip_stop x WHERE x.trip_id = t.trip_id
+           ) THEN 'cancelled'
+            WHEN f.actual_departure IS NOT NULL AND z.actual_arrival IS NOT NULL
+                THEN 'completed'
+            WHEN f.actual_departure IS NOT NULL THEN 'in_progress'
+            ELSE 'unknown:D'
+        END AS trip_status
+FROM trip t
+JOIN Schedule s ON s.schedule_id = t.schedule_id
+JOIN Line_scheme ls ON ls.scheme_id = s.scheme_id
+LEFT JOIN LATERAL( -- первая остановка (Lateral видит таблицу t внутри подзапроса)
+    SELECT *
+    FROM Trip_stop x
+    WHERE x.trip_id = t.trip_id AND x.status <> 'cancelled'
+    ORDER BY COALESCE(x.planned_arrival, x.planned_departure) ASC NULLS LAST, x.stop_id -- (NULL в конец)
+    LIMIT 1 -- ВОТ ТУТ НУЖЕН ИНДЕКС. Для каждого из 5135 рейсов он заново просматривает таблицу Trip_stop. Записей в Trip_stop много, из 661295 подошло 5
+) f ON true -- без условия соединения таблиц
+LEFT JOIN LATERAL ( -- последняя остановка
+    SELECT *
+    FROM Trip_stop x
+    WHERE x.trip_id = t.trip_id AND x.status <> 'cancelled'
+    ORDER BY COALESCE(x.planned_arrival, x.planned_departure) DESC NULLS LAST, x.stop_id DESC
+    LIMIT 1 -- ВОТ ТУТ НУЖЕН ИНДЕКС. ПО АНАЛОГИИ Для каждого из 5135 рейсов он заново просматривает таблицу Trip_stop. Записей в Trip_stop много, из 661295 подошло 5 (1ый индекс тоже покрывает этот запрос)
+) z ON true; -- тут данные последней остановки
+
+
+EXPLAIN (ANALYZE, BUFFERS)
+--2. Отчет по станциям за 1ый квартал 2025 года
+WITH stops AS ( -- все остановки, которые были сделаны на всех неотмененных рейсах с 1 янв по 31 марта 2025
+    SElECT x.station_id, x.status, t.line_id,
+           EXTRACT(EPOCH FROM x.actual_arrival - x.planned_arrival) / 60 AS arrival_min,
+           EXTRACT(EPOCH FROM x.actual_departure - x.planned_departure) / 60 AS departure_min
+    FROM report_trips t
+    JOIN Trip_stop x USING (trip_id)
+    WHERE t.trip_date >= DATE '2025-01-01' AND t.trip_date < DATE '2025-04-01' AND t.trip_status <> 'cancelled'
+),
+stop_stats AS ( -- статы по остановкам
+    SELECT station_id,
+           COUNT(*) FILTER (WHERE status <> 'cancelled') AS stops,
+           COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled_stops,
+           COUNT(*) FILTER (WHERE status <> 'cancelled' AND arrival_min > 5) AS late_arrivals,
+           COUNt(*) FILTER (WHERE status <> 'cancelled' AND departure_min > 5) AS late_departures,
+           AVG(arrival_min) FILTER (WHERE status <> 'cancelled' AND arrival_min > 5) AS avg_arrival_min,
+           AVG(departure_min) FILTER (WHERE status <> 'cancelled' AND departure_min > 5) AS avg_departure_min
+    FROM stops
+    GROUP BY station_id
+),
+top_line AS ( -- линия с которой чаще всего были опоздания
+    SELECT station_id, line_id -- DISTINCT ON (station_id) - оставит только верхнюю строку
+    FROM stops
+    WHERE status <> 'cancelled' AND departure_min > 5 -- учитываем опоздания
+    GROUP BY station_id, line_id
+    ORDER BY station_id, COUNT(*) DESC, line_id -- внутри каждой станции сортируем линии по убыванию колва опозданий
+    LIMIT 1
+),
+order_stats AS ( -- статы по распоряжениям
+    SELECT station_id, COUNT(*) AS orders
+    FROM Order_station JOIN Operational_order USING(order_id)
+    WHERE issue_datetime >= TIMESTAMP '2025-01-01'
+        AND issue_datetime < TIMESTAMP '2025-04-01'
+    GROUP BY station_id
+),
+incident_stats AS ( -- статы по инцидентам
+    SELECT station_id, MAX(event_datetime) AS last_incident
+    FROM Incident
+    WHERE station_id IS NOT NULL
+      AND event_datetime >= TIMESTAMP '2025-01-01'
+      AND event_datetime <  TIMESTAMP '2025-04-01'
+    GROUP BY station_id
+),
+stations_without_stops AS ( -- тут найти станции, у которых не было ни одной остановки
+    SELECT s.station_id
+    FROM Station s
+    LEFT JOIN stop_stats a
+           ON a.station_id = s.station_id
+          AND a.stops > 0
+    WHERE a.station_id IS NULL -- у которых нет статистики остановок
+)
+SELECT s.code, s.name, s.latitude, s.longitude, s.status,
+       COALESCE(a.stops, 0) AS stops,
+       COALESCE(a.late_arrivals, 0) AS late_arrivals,
+       COALESCE(a.late_departures, 0) AS late_departures,
+       ROUND(a.avg_arrival_min, 2) AS avg_arrival_min,
+       ROUND(a.avg_departure_min, 2) AS avg_departure_min,
+       COALESCE(a.cancelled_stops, 0) AS cancelled_stops,
+       COALESCE(o.orders, 0) AS orders,
+       l.name AS top_line, i.last_incident,
+       missing.station_id IS NOT NULL AS no_stops
+FROM Station s
+LEFT JOIN stop_stats a USING (station_id)
+LEFT JOIN order_stats o USING(station_id)
+LEFT JOIN incident_stats i USING(station_id)
+LEFT JOIN top_line tl USING (station_id)
+LEFT JOIN Line l ON l.line_id = tl.line_id
+LEFT JOIN stations_without_stops missing USING (station_id)
+ORDER BY late_departures DESC, s.code;
+
+
+
+DROP INDEX IF EXISTS lab7_stop_trip_idx;
+
+-- top_line, order_stats, incident_stats, stations_without_stops - используются один раз в запросе, поэтому постгре встроил их в основной планн
+-- stops, stop_stats - нужны, потому что есть > 1 потребителя
+--      stops используют stop_stats и top_line
+--      stop_stats - используют stations_without_stops и финальный SELECT
+
+-- Seq Scan - последовательно читает страницы таблицы и проверяет Filter для строк
+-- Index Scan - по Index Cond находит записи в индексе, затем по ссылкам читает строки таблицы
+-- Index Only Scan - берет нужные значения из индекса. При необходимости обращается к таблице, чтобы проверить видимость строки
+-- Bitmap Scan - собирает адреса подходящих строк, затем Bitmap Heap Scan читает нужные страницы таблицы, группируя обращеия по страницам (это когда подходящих строк уже достаточно много, но читать всю таблицу все еще не выгодно)
+
+-- Nested loop - поиск совпадений для каждой строки слева (берет строку из левой ветки и запускает правую ветку для нее)
+-- Hash Join - поиск совпадений в хеш таблице (Hash читает одну ветку и строит хеш-таблицу по ключу соединения. Затем hash Join читает другую ветку и для каждой строки ищет совпадение по этому ключу)
+-- Merge Join - обе ветки идут в порядке ключа соединения. Postgres сравнивает текущие ключи и продвигается по той строне, где ключ меньше. Если ключи равны, то отдает совпадение.
+
+
+
+-- страница - блок данных, которым PostgreSQL читает и хранит таблицы и индексы. Обычно одна страница занимает 8 КиБ. В одной странице таблицы могут лежать сразу несколько строк.
+-- узел плана - одна операция, которую Postgres проверяет в плане запроса
+-- cost - оценка стоимости работы в условных единицах. Планировщик учитывает чтение страниц, обработку строк и другие операции (первое - стоимость до выдачи 1ой строки, второе - стоимость до выдачи всех строк)
+-- actual time - просмотр фактических миллисекунд
+--      actual time=214.032..1139.168 - первую строку узел выдал через 214 мс, а всю выдачу совершил примерно через 1139.168 ms
+-- rows - сколько строк узел выдает наверх
+-- rows=540 (слева) - планировщик ожидал, что узел выдаст 540 строк
+-- rows=40 (справа) - узел фактически выдал 40 строк (по одной на каждую из 40 станций)
+-- buffers shared read = 1 - значит, что PostgreSQL один раз загрузил страницу данных в общий буферный кэш
+-- width - оценка среднего размера одной выходной строки в байтах
+-- loops=40 у дочернего соединения, потому что поиск остановки повторился для каждой станции (всего 40 станций), поэтому и 40 loops
+-- Buffers: shared hit=6 read=309481
+--      shered hit=6 - нужная страница уже была в общем кэше 6 раз
+--      read=309481 - страницы в кэше PostgreSQL не было, и её пришлось загрузить. Она могла прийти из кэша ОС или с диска. (пришлось загружать 309481 раз)
+-- CTE Scan on stops читается как "чтение строк из результата"
+
+
+-- ПОТОМ ПРИМЕНИЛИ ИНДЕКС
+-- Rows Removed by Filter: 0 - среди найденных остановок PostgreSQL отбрасывает отменённые. Только эти отбрасывания попадают в Rows Removed by Filter. А потом он делит на 5135 чтобы получить среднее
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- ЗАПРОС 4 ИНДЕКСЫ
+
+CREATE INDEX IF NOT EXISTS lab7_incident_event_datetime_idx
+    ON Incident (event_datetime);
+ANALYZE Incident;
+-- Тут планировщик вообще решает оставить этот index и использовать обычный Seq Scan.
+-- Тут проблема в том, что у меня в Incident всего 211 строк и все они нужны для отчета.
+--      Index тут излишен, потому что через index нам тоже придется прочитать все 211 записей. Это же можно сделать через Seq Scan
+--      Вот если бы было 1 млн записей из которых 211 нам подходят, то index бы помог скипнуть миллион данных и сразу пойти на 2025 год
+-- Индекс тут излишен потому что планировщик выбирает какие страницы дешевле читать. Индекс - отдельная структура со своими страницами. Его создание само по себе не удешевляет чтение таблицы
+--      Индекс все равно посетит те же 3 страницы таблицы, которые посетит Seq Scan, но помимо этого индекс посетит еще и страницы индекса (записи индекса)
+
+-- стат. данные рейса + данные о первой и посдней остановке
+CREATE OR REPLACE TEMP VIEW report_trips AS -- сохраненный SQL запрос в бд
+SELECT t.trip_id, t.trip_date, t.train_id, s.scheme_id, ls.line_id,
+       f.station_id AS origin_id, z.station_id AS destinatin_id,
+       f.actual_departure AS departed_at, z.actual_arrival AS arrived_at,
+       EXTRACT(EPOCH FROM f.actual_departure - f.planned_departure) / 60 AS departure_min, -- EPOCH вытащит интервал в общее колво секунд
+       EXTRACT(EPOCH FROM z.actual_arrival - z.planned_arrival) / 60 AS arrival_min,
+       CASE
+           WHEN f.stop_id IS NULL AND EXISTS(
+               SELECT 1 FROM Trip_stop x WHERE x.trip_id = t.trip_id
+           ) THEN 'cancelled'
+            WHEN f.actual_departure IS NOT NULL AND z.actual_arrival IS NOT NULL
+                THEN 'completed'
+            WHEN f.actual_departure IS NOT NULL THEN 'in_progress'
+            ELSE 'unknown:D'
+        END AS trip_status
+FROM trip t
+JOIN Schedule s ON s.schedule_id = t.schedule_id
+JOIN Line_scheme ls ON ls.scheme_id = s.scheme_id
+LEFT JOIN LATERAL( -- первая остановка (Lateral видит таблицу t внутри подзапроса)
+    SELECT *
+    FROM Trip_stop x
+    WHERE x.trip_id = t.trip_id AND x.status <> 'cancelled'
+    ORDER BY COALESCE(x.planned_arrival, x.planned_departure) ASC NULLS LAST, x.stop_id -- (NULL в конец)
+    LIMIT 1
+) f ON true -- без условия соединения таблиц
+LEFT JOIN LATERAL ( -- последняя остановка
+    SELECT *
+    FROM Trip_stop x
+    WHERE x.trip_id = t.trip_id AND x.status <> 'cancelled'
+    ORDER BY COALESCE(x.planned_arrival, x.planned_departure) DESC NULLS LAST, x.stop_id DESC
+    LIMIT 1
+) z ON true; -- тут данные последней остановки
+
+EXPLAIN (ANALYZE, BUFFERS)
+
+
+--4. Статистика по месяцам за 2025
+WITH months AS (
+    SELECT generate_series(TIMESTAMP '2025-01-01', TIMESTAMP '2025-12-01', -- создаем серию с интервалом 1 месяц как ::date
+           INTERVAL '1 month')::date AS month_start
+),
+trips AS ( -- обработка tripов
+    SELECT trip_id, trip_status, line_id, departure_min,
+           date_trunc('month', trip_date::timestamp)::date AS month_start -- отбрасывает все до месяца (сначала в дата-время и потом trunc)
+    FROM report_trips
+    WHERE trip_date >= DATE '2025-01-01' AND trip_date < DATE '2026-01-01'
+),
+trip_stats AS ( -- статы по рейсам
+    SELECT month_start, COUNT(*) AS trips,
+           COUNT(*) FILTER(WHERE trip_status = 'cancelled') AS cancelled,
+           COUNT(*) FILTER(WHERE trip_status <> 'cancelled' AND departure_min > 5) AS late_departures,
+           AVG(departure_min) FILTER(WHERE trip_status <> 'cancelled') AS avg_departure_min
+    FROM trips
+    GROUP BY month_start
+),
+stop_stats AS ( -- статы по остановкам
+    SELECT t.month_start, COUNT(*) AS stops
+    FROM trips t JOIN Trip_stop s USING (trip_id)
+    WHERE t.trip_status <> 'cancelled' AND s.status <> 'cancelled'
+    GROUP BY t.month_start
+),
+top_line AS (
+    SELECT DISTINCT ON (month_start) month_start, line_id, COUNT(*) AS trips
+    FROM trips
+    GROUP BY month_start, line_id
+    ORDER BY month_start, COUNT(*) DESC, line_id -- COUNT(*) DESC - сортируем линии по убыванию количества рейсов
+),
+order_stats AS (
+    SELECT date_trunc('month', issue_datetime)::date AS month_start, COUNT(*) AS orders
+    FROM Operational_order
+    WHERE issue_datetime >= TIMESTAMP '2025-01-01'
+        AND issue_datetime < TIMESTAMP '2026-01-01'
+    GROUP BY month_start
+),
+incident_stats AS (
+    SELECT date_trunc('month', event_datetime)::date AS month_start, COUNT(*) AS incidents
+    FROM incident
+    WHERE event_datetime >= TIMESTAMP '2025-01-01'
+        AND event_datetime <  TIMESTAMP '2026-01-01'
+    GROUP BY month_start
+),
+monthly AS (
+    SELECT month_start, EXTRACT(MONTH FROM month_start)::int AS month_num,
+           COALESCE(t.trips, 0) AS trips, COALESCE(t.cancelled, 0) AS cancelled,
+           COALESCE(s.stops, 0) AS stops, COALESCE(t.late_departures, 0) AS late_departures,
+           l.name AS top_line, COALESCE(tl.trips, 0) AS top_line_trips,
+           COALESCE(o.orders, 0) AS orders, COALESCE(i.incidents, 0) AS incidents,
+           t.avg_departure_min,
+           LAG(COALESCE(t.trips, 0)) OVER (ORDER BY month_start) AS previous_trips
+    FROM months
+    LEFT JOIN trip_stats t USING (month_start)
+    LEFT JOIN stop_stats s USING (month_start)
+    LEFT JOIN top_line tl USING (month_start)
+    LEFT JOIN Line l USING (line_id)
+    LEFT JOIN order_stats o USING (month_start)
+    LEFT JOIN incident_stats i USING (month_start)
+)
+SELECT (ARRAY['Январь','Февраль','Март','Апрель','Май','Июнь',
+              'Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'])[month_num] AS month_name,
+       month_num, trips, cancelled,
+       ROUND(100.0 * cancelled / NULLIF(trips, 0), 2) AS cancelled_pct,
+       stops, late_departures, top_line, top_line_trips, orders, incidents,
+       ROUND(100.0 * (trips - previous_trips) / NULLIF(previous_trips, 0), 2) AS change_pct,
+       ROUND(avg_departure_min, 2) AS avg_departure_min
+FROM monthly
+ORDER BY month_num;
+
+DROP INDEX IF EXISTS lab7_incident_event_datetime_idx;
